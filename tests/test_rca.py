@@ -149,7 +149,7 @@ def test_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         RCAConfig.from_env()
 
 
-def test_registration_preserves_existing_key_and_reports_missing(tmp_path: Path) -> None:
+def test_registration_versions_changed_drafts_and_reports_missing(tmp_path: Path) -> None:
     database = tmp_path / "prompts.db"
     with prompt_store(database):
         PromptStore.add_prompt("rca.master.system", "Custom instructions")
@@ -158,8 +158,11 @@ def test_registration_preserves_existing_key_and_reports_missing(tmp_path: Path)
         register()
         register()
     with prompt_store(database):
-        assert load_prompts().master == "Custom instructions"
-        for role in ("master", "logs", "research"):
+        assert PromptStore.load_prompt("rca.master.system", version=1) == "Custom instructions"
+        assert load_prompts().master == PromptStore.load_prompt("rca.master.system", version=2)
+        with pytest.raises(LookupError):
+            PromptStore.load_prompt("rca.master.system", version=3)
+        for role in ("logs", "research"):
             with pytest.raises(LookupError):
                 PromptStore.load_prompt(f"rca.{role}.system", version=2)
 
@@ -230,3 +233,94 @@ def test_budget_for_master_and_research(
     ]
     assert [len(f.encode()) for f in findings] == [1800, 1800]
     assert master.token_estimator.next_request(master.messages, master.tools) < 6400
+
+
+@pytest.mark.parametrize("repository,path", [("", ""), ("acme/web", ""), ("acme/web", "test-app/")])
+def test_service_source_reaches_only_scoped_research_tools(
+    repository: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    prompts: Prompts,
+    app_logger: ApplicationLogger,
+) -> None:
+    from harness.mcp.runtime import RemoteTool
+
+    monkeypatch.delenv("RCA_SERVICE_SOURCE", raising=False)
+    monkeypatch.delenv("RCA_SERVICE_PATH", raising=False)
+    if repository:
+        monkeypatch.setenv("RCA_SERVICE_SOURCE", repository)
+    if path:
+        monkeypatch.setenv("RCA_SERVICE_PATH", path)
+    config = RCAConfig.from_env()
+    assert (config.service_source, config.service_path) == (repository, path)
+
+    github = Mock()
+    github.name = "github"
+    github.config.max_result_bytes = 4096
+    github.request.return_value = {"content": [{"type": "text", "text": "source"}]}
+    tool_names = ["issue_read", "get_file_contents", "search_issues"]
+    github_tools = [RemoteTool(github, {"name": name}) for name in tool_names]
+    docs = SpecialistTool("context7__query-docs", "Documentation", lambda _: "docs")
+    research = Mock()
+    research.generate_next.return_value = reply("Done")
+    master = build_master(
+        Mock(), Mock(), research, app_logger, [*github_tools, docs], Mock(), prompts, config
+    )
+    assert json.loads(master.executor.execute("research_mcp", {"question": "Check docs"}))[
+        "success"
+    ]
+    definitions, messages = research.generate_next.call_args.args
+    suffix = f"\nService source: {repository}" if repository else ""
+    if path:
+        suffix += f" (path: {path})"
+    assert master.system_prompt == prompts.master + suffix
+    assert messages[0]["content"] == prompts.research + suffix
+    expected = {docs.name}
+    if repository:
+        expected.update(t.name for t in github_tools)
+    assert {d["function"]["name"] for d in definitions} == expected
+
+    target = {"owner": "invented", "repo": "web"}
+    research.generate_next.side_effect = [
+        reply(tool="github__get_file_contents", args=target),
+        reply("Finished"),
+    ]
+    master.executor.execute("research_mcp", {"question": "Check source"})
+    result = json.loads(research.generate_next.call_args.args[1][-2]["content"])
+    assert not result["success"]
+    if repository:
+        assert repository in result["error"]
+    github.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "name,args,allowed",
+    [
+        ("get_file_contents", {"owner": "ACME", "repo": "Web", "path": "src"}, True),
+        ("issue_read", {"owner": "acme", "repo": "other"}, False),
+        ("search_issues", {"query": "route overlap"}, True),
+        ("search_issues", {"query": "repo:acme/web route"}, True),
+        ("search_issues", {"owner": "other", "repo": "web", "query": "error"}, False),
+        ("search_issues", {"query": "route OR repo:other/service"}, False),
+    ],
+)
+def test_repository_guard(name: str, args: dict, allowed: bool) -> None:
+    from harness.mcp.runtime import RemoteTool
+    from rca.repository import research_tools
+
+    client = Mock()
+    client.name = "github"
+    client.config.max_result_bytes = 4096
+    client.request.return_value = {"content": [{"type": "text", "text": "ok"}]}
+    (tool,) = research_tools([RemoteTool(client, {"name": name})], "acme/web")
+    if not allowed:
+        with pytest.raises(ToolExecutionError, match="acme/web"):
+            tool.driver(args)
+        client.request.assert_not_called()
+        return
+    assert tool.driver(args)["text"] == "ok"
+    forwarded = client.request.call_args.args[1]["arguments"]
+    if name == "search_issues":
+        assert forwarded["query"] == "repo:acme/web " + args["query"].removeprefix("repo:acme/web ")
+    else:
+        assert forwarded == {**args, "owner": "acme", "repo": "web"}

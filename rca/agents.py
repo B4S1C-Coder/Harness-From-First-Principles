@@ -26,6 +26,7 @@ from harness.tools import BaseTool, ExternalTool
 
 from .config import CONTEXT_BUDGET, RCAConfig
 from .prompts import Prompts
+from .repository import research_tools
 
 
 class _ReportHandler:
@@ -143,7 +144,8 @@ def build_master(
     prompts: Prompts,
     config: RCAConfig,
 ) -> ReportingAgent:
-    remote_tools = tuple(mcp_tools)
+    remote_tools = tuple(research_tools(mcp_tools, config.service_source))
+    suffix = config.source_prompt_suffix
 
     def agent(
         client: SyncTextLLMClient, prompt: str, tools: Iterable[BaseTool], turns: int
@@ -162,7 +164,7 @@ def build_master(
 
     def research(question: str) -> str:
         researcher = agent(
-            research_client, prompts.research, remote_tools, config.research_max_tool_turns
+            research_client, prompts.research + suffix, remote_tools, config.research_max_tool_turns
         )
         return run_turn(researcher, question)
 
@@ -173,7 +175,7 @@ def build_master(
 
     return agent(
         master_client,
-        prompts.master,
+        prompts.master + suffix,
         [
             SpecialistTool(
                 "analyze_logs",
@@ -183,7 +185,11 @@ def build_master(
             ),
             SpecialistTool(
                 "research_mcp",
-                "Research GitHub source, issues and Context7 documentation.",
+                (
+                    "Research GitHub source, issues and Context7 documentation."
+                    if config.service_source
+                    else "Research library documentation using Context7."
+                ),
                 research,
                 config,
             ),

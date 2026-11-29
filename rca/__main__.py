@@ -24,7 +24,10 @@ def main() -> None:
 
     source = KafkaLogSource(config.brokers, config.topic, config.offsets_per_partition)
     with closing(ApplicationLogger(ROOT / "logs", console=True)) as logger:
-        with MCPRuntime(load_mcp_config(ROOT / "servers.json"), logger) as runtime:
+        servers = load_mcp_config(ROOT / "context7.json")
+        if config.service_source:
+            servers.update(load_mcp_config(ROOT / "github.json"))
+        with MCPRuntime(servers, logger) as runtime:
             master = build_master(
                 TextOnlyRetryClient(SyncTextLLMClient(model=config.master_model)),
                 TextOnlyRetryClient(SyncTextLLMClient(model=config.log_model)),
