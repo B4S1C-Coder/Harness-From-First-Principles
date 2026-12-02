@@ -13,6 +13,7 @@ from harness.log.log_backend import SQLiteLogs
 from harness.prompts import PromptStore
 from harness.logger import ApplicationLogger
 from rca.agents import SpecialistTool, build_master, build_log_agent, run_turn
+from rca.trace import tracing
 from rca.config import RCAConfig, CONTEXT_BUDGET
 from rca.prompts import Prompts, load_prompts, prompt_store, register
 
@@ -60,7 +61,28 @@ def test_master_only_receives_specialist_findings(
     ]
     remote = SpecialistTool("context7__query-docs", "Test fixture", lambda _: "private-doc")
     master = build_master(large, large, small, app_logger, [remote], source, prompts, RCAConfig())
-    assert run_turn(master, "Investigate") == "Investigation complete"
+    events = []
+    with tracing(events.append):
+        assert run_turn(master, "Investigate") == "Investigation complete"
+    starts = [e for e in events if e["type"] == "tool_start"]
+    ends = {e["id"]: e for e in events if e["type"] == "tool_end"}
+    assert len(starts) == len(ends)
+    assert all(ends[e["id"]]["success"] for e in starts)
+    assert {e["name"] for e in starts} >= {
+        "analyze_logs",
+        "research_mcp",
+        "incident_digest",
+        "scan_signatures",
+        "timeline",
+        "context7__query-docs",
+    }
+    outer = {e["name"]: e["id"] for e in starts if e["parent"] is None}
+    assert outer.keys() == {"analyze_logs", "research_mcp"}
+    assert all(e["parent"] == outer[e["agent"]] for e in starts if e["parent"])
+    doc = next(e for e in starts if e["name"] == "context7__query-docs")
+    assert doc["arguments"] == {"question": "routing"}
+    assert "private-doc" in str(ends[doc["id"]]["result"])
+
     assert set(master.executor.definitions()) == {"analyze_logs", "research_mcp"}
     history = json.dumps(master.messages)
     assert "Route mismatch at partition:1" in history and "First matching route wins" in history

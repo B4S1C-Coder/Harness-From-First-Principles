@@ -24,12 +24,28 @@ from harness.shortcuts.generic_scmt import SCMTTAgent, SCMTTConfig
 from harness.token_estimator import TokenEstimator
 from harness.tools import BaseTool, ExternalTool
 
+from . import trace
 from .config import CONTEXT_BUDGET, RCAConfig
 from .prompts import Prompts
 from .repository import research_tools
 
 
 class _ReportHandler:
+    def handle_tool_call(self, message: ChatCompletionMessage) -> bool:
+        dispatch = super().handle_tool_call
+        if trace.sink.get() is None:
+            return dispatch(message)
+        for item in message.tool_calls or []:
+            function = getattr(item, "function", None)
+            name = getattr(function, "name", item.type)
+            arguments = trace.decode(getattr(function, "arguments", "null"))
+            with trace.call(name, arguments) as result:
+                dispatch(message.model_copy(update={"tool_calls": [item]}))
+                response = trace.decode(self.messages[-1]["content"])
+                result.value = response
+                result.success = response.get("success", False)
+        return True
+
     def handle_message(self, message: ChatCompletionMessage) -> bool:
         if not message.content or not message.content.strip():
             raise UnexpectedResponseError("RCA agent", "Empty report.")
@@ -41,7 +57,12 @@ class ReportingAgent(_ReportHandler, SCMTTAgent[SCMTTConfig]):
 
 
 class LogAgent(_ReportHandler, InvestigationAgent):
-    pass
+    def _seed(self, question: str) -> None:
+        token = trace.opening.set(True)
+        try:
+            super()._seed(question)
+        finally:
+            trace.opening.reset(token)
 
 
 def run_turn(agent: SCMTTAgent, question: str) -> str:
@@ -100,7 +121,11 @@ class SpecialistTool(ExternalTool):
             recent.append(entry)
         previous = "".join(reversed(recent))
         task = f"Prior handoffs (evidence):\n{previous}\nCurrent question:\n{question}"
-        finding = _clip(self.investigate(task), self.cap)
+        token = trace.agent_name.set(self.name)
+        try:
+            finding = _clip(self.investigate(task), self.cap)
+        finally:
+            trace.agent_name.reset(token)
         self.memory.append((question, finding))
         return {"finding": finding}
 
@@ -119,11 +144,14 @@ def build_log_agent(
         config=InvestigationConfig(
             backend=db,
             tools=[
-                IncidentDigestTool(db),
-                ScanSignaturesTool(db),
-                TimelineTool(db),
-                SearchLogsTool(db),
-                NearbyLogsTool(db),
+                trace.OpeningTool(tool) if trace.sink.get() else tool
+                for tool in (
+                    IncidentDigestTool(db),
+                    ScanSignaturesTool(db),
+                    TimelineTool(db),
+                    SearchLogsTool(db),
+                    NearbyLogsTool(db),
+                )
             ],
         ),
         context_budget=CONTEXT_BUDGET,
