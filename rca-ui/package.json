@@ -1,0 +1,20 @@
+{
+  "name": "faultline-rca",
+  "private": true,
+  "packageManager": "pnpm@10.14.0",
+  "scripts": {
+    "dev": "node server.mjs",
+    "build": "next build --webpack",
+    "start": "node server.mjs --production",
+    "test": "node --test bridge.test.mjs transcript.test.mjs"
+  },
+  "dependencies": {
+    "next": "^16.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
+    "three": "^0.182.0",
+    "ws": "^8.18.3"
+  }
+}

@@ -36,3 +36,5 @@ Each log delegation opens a fresh Kafka snapshot. The investigator starts with a
 ## Citing a finding
 
 Use the exact request ID and timestamp as the primary reference, for example `request=8ac1f4d2` at `2026-11-25 18:10:02,137`. Include a short excerpt if the ID is absent or multiple records match. A secondary reference such as `app-logs[0]@40:3` identifies the third ingested record in that partition’s snapshot starting at offset 40. Its line number is snapshot-local. In a later delegation, search by request ID and timestamp while the record is still in the window.
+
+For a browser chat with live tool arguments and results, see the [local RCA workspace](../rca-ui/README.md).
